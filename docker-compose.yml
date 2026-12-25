@@ -27,6 +27,9 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       # Topics are created explicitly by the producer (with the partition count we want)
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Store topic data on the mounted volume. Without this the image writes to
+      # /tmp/kraft-combined-logs inside the container and loses everything on recreate.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
       # Memory: cap the JVM heap (default is up to 1 GB)
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
       # Disk: Kafka is a buffer, not the archive (Delta is). Keep at most 24 h

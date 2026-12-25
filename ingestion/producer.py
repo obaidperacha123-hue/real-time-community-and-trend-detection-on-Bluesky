@@ -192,6 +192,12 @@ class Ingestor:
                       self.errors_since_save, self.last_error)
             self.errors_since_save = 0
             self.rewind = True
+            # If Kafka came back empty (e.g. container recreated), the topics are
+            # gone and auto-create is off: recreate them before replaying.
+            try:
+                await asyncio.to_thread(ensure_topics, KAFKA_BOOTSTRAP)
+            except Exception as e:
+                log.warning("could not check topics: %s", e)
         elif remaining == 0:
             save_cursor(candidate)
             self.saved_cursor = candidate
