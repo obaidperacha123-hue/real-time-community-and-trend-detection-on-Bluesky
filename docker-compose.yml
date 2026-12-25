@@ -1,7 +1,8 @@
-# Single-node Kafka (KRaft mode, no ZooKeeper) + a web UI to inspect topics.
-# Start:  docker compose up -d
-# UI:     http://localhost:8080
-# Stop:   docker compose down        (add -v to also wipe the data volume)
+# Laptop-friendly stack (sized for ~8 GB RAM and limited disk).
+#   Kafka (always on):        docker compose up -d kafka
+#   Kafka UI (optional):      docker compose --profile ui up -d kafka-ui   -> http://localhost:8080
+#   Spark bronze (on demand): docker compose run --rm spark-bronze          (processes new data, then exits)
+#   Stop everything:          docker compose down
 
 services:
   kafka:
@@ -26,8 +27,14 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       # Topics are created explicitly by the producer (with the partition count we want)
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-      # Keep 3 days of raw events so a laptop disk doesn't fill up
-      KAFKA_LOG_RETENTION_HOURS: 72
+      # Memory: cap the JVM heap (default is up to 1 GB)
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+      # Disk: Kafka is a buffer, not the archive (Delta is). Keep at most 24 h
+      # AND at most ~64 MB per partition (15 partitions => ~1 GB worst case).
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_LOG_RETENTION_BYTES: 67108864
+      KAFKA_LOG_SEGMENT_BYTES: 16777216          # small segments so size-based cleanup can work
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
@@ -39,6 +46,7 @@ services:
   kafka-ui:
     image: kafbat/kafka-ui:latest
     container_name: kafka-ui
+    profiles: ["ui"]                # optional: only starts with --profile ui (saves ~300 MB RAM)
     ports:
       - "8080:8080"
     environment:
@@ -48,17 +56,20 @@ services:
       kafka:
         condition: service_healthy
 
-  # Spark Structured Streaming job: Kafka -> Delta Lake bronze table
+  # Spark job: Kafka -> Delta Lake bronze table.
+  # Runs ON DEMAND (availableNow trigger): reads everything new in Kafka since the
+  # last run, writes it to Delta, then exits and frees its memory. Same code and
+  # exactly-once checkpoint as an always-on stream; set TRIGGER_MODE=continuous
+  # to keep it running on a machine with more RAM.
   spark-bronze:
     image: spark:3.5.8-scala2.12-java17-python3-ubuntu
     container_name: spark-bronze
     user: root                      # needed to write the jar cache and the lake volume
-    ports:
-      - "4050:4040"                 # Spark UI: http://localhost:4050 (4040 is often taken)
     environment:
       KAFKA_BOOTSTRAP: kafka:19092
       LAKE_PATH: /lake
       PYTHONPATH: /app
+      TRIGGER_MODE: availableNow
     volumes:
       - ./spark:/app                # job code from this repo
       - lake:/lake                  # Delta tables + streaming checkpoints
@@ -67,12 +78,13 @@ services:
       /opt/spark/bin/spark-submit
       --master local[2]
       --driver-memory 1g
+      --conf spark.ui.enabled=false
       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8,io.delta:delta-spark_2.12:3.3.2
       /app/bronze_stream.py
     depends_on:
       kafka:
         condition: service_healthy
-    restart: unless-stopped         # if it crashes, restart; the checkpoint makes that safe
+    restart: "no"
 
 volumes:
   kafka-data:

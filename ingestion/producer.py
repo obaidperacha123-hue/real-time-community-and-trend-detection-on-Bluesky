@@ -30,6 +30,9 @@ STATS_EVERY_S = 10          # how often to log throughput
 CURSOR_SAVE_EVERY_S = 5     # how often to persist the cursor
 REWIND_US = 5_000_000       # on reconnect, rewind 5 s so no events are missed
                             # (this creates a few duplicates: dedupe in the silver layer)
+# If the saved cursor is older than this, skip the backlog and start from live.
+# Replaying many hours at 20k+ events/s can overwhelm a laptop (and its disk).
+MAX_BACKFILL_MIN = float(os.getenv("MAX_BACKFILL_MIN", "15"))
 
 # Record type (Jetstream "collection") -> Kafka topic
 COLLECTION_TOPICS = {
@@ -105,16 +108,30 @@ class Ingestor:
             "queue.buffering.max.messages": 500_000,
             "queue.buffering.max.kbytes": 512 * 1024,
         })
-        self.cursor = load_cursor()
+        cursor = load_cursor()
+        if cursor and (time.time() * 1e6 - cursor) > MAX_BACKFILL_MIN * 60e6:
+            age_h = (time.time() * 1e6 - cursor) / 3.6e9
+            log.warning("saved cursor is %.1f h old (> %.0f min): skipping the backlog, "
+                        "starting from live", age_h, MAX_BACKFILL_MIN)
+            cursor = None
+        self.cursor = cursor            # newest event handed to the producer
+        self.saved_cursor = cursor      # newest event CONFIRMED in Kafka and saved to disk
+        self.rewind = False             # set when deliveries fail: replay from saved_cursor
         self.stop = asyncio.Event()
         self.counts: dict[str, int] = {t: 0 for t in ALL_TOPICS}
-        self.delivery_errors = 0
+        self.delivery_errors = 0        # total, for the stats line
+        self.errors_since_save = 0      # failures since the last checkpoint
+        self.last_error = None
         self.buffer_waits = 0
 
     def _on_delivery(self, err, _msg) -> None:
+        # Called by the Kafka client once per message. Don't log every failure:
+        # if Kafka is down that is thousands of lines a second. Count them instead;
+        # the checkpoint loop reports and reacts.
         if err is not None:
             self.delivery_errors += 1
-            log.error("delivery failed: %s", err)
+            self.errors_since_save += 1
+            self.last_error = err
 
     def handle(self, raw: str | bytes) -> None:
         try:
@@ -146,9 +163,8 @@ class Ingestor:
             await asyncio.sleep(1)
             now = time.monotonic()
             if self.cursor and now - last_save >= CURSOR_SAVE_EVERY_S:
-                self.producer.flush(5)      # only save a cursor whose events are in Kafka
-                save_cursor(self.cursor)
-                last_save = now
+                await self.checkpoint()
+                last_save = time.monotonic()
             if now - last_stats >= STATS_EVERY_S:
                 elapsed = now - last_stats
                 rates = {t.split(".")[1]: (self.counts[t] - last_counts[t]) / elapsed
@@ -161,6 +177,27 @@ class Ingestor:
                 if total == 0:
                     log.warning("no events received in the last %ds", int(elapsed))
                 last_counts, last_stats = dict(self.counts), now
+
+    async def checkpoint(self) -> None:
+        """Save the cursor only once every event up to it is confirmed in Kafka.
+        If any delivery failed, keep the old cursor and replay from it instead,
+        so a Kafka outage causes duplicates (removed later) rather than data loss."""
+        candidate = self.cursor
+        # flush() blocks until Kafka acknowledges; run it in a thread so the
+        # WebSocket keeps answering pings meanwhile
+        remaining = await asyncio.to_thread(self.producer.flush, 5)
+        if self.errors_since_save:
+            log.error("%d events failed to reach Kafka (last error: %s); "
+                      "replaying from the last confirmed cursor",
+                      self.errors_since_save, self.last_error)
+            self.errors_since_save = 0
+            self.rewind = True
+        elif remaining == 0:
+            save_cursor(candidate)
+            self.saved_cursor = candidate
+        else:
+            log.warning("Kafka is slow: %d events still unconfirmed after 5 s; "
+                        "cursor not advanced", remaining)
 
     async def consume(self) -> None:
         backoff = 1
@@ -175,6 +212,15 @@ class Ingestor:
                         self.handle(raw)
                         if self.stop.is_set():
                             break
+                        if self.rewind:
+                            break
+                if self.rewind:
+                    self.rewind = False
+                    self.cursor = self.saved_cursor
+                    log.warning("reconnecting from cursor %s in %ss to replay failed events",
+                                self.cursor, max(backoff, 5))
+                    await asyncio.sleep(max(backoff, 5))   # give Kafka time to recover
+                    backoff = min(backoff * 2, 60)
             except (websockets.ConnectionClosed, OSError) as e:
                 log.warning("connection lost: %s; retrying in %ss", e, backoff)
                 await asyncio.sleep(backoff)
@@ -201,9 +247,12 @@ class Ingestor:
         consumer.cancel()
         stats.cancel()
         log.info("shutting down, flushing producer...")
-        self.producer.flush(10)
-        if self.cursor:
+        remaining = self.producer.flush(10)
+        if self.cursor and remaining == 0 and self.errors_since_save == 0:
             save_cursor(self.cursor)
+        else:
+            log.warning("not all events confirmed; keeping last confirmed cursor %s",
+                        self.saved_cursor)
         log.info("done. totals: %s", self.counts)
 
 

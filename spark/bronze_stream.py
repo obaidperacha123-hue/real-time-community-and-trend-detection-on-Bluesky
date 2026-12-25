@@ -1,6 +1,12 @@
 """
 Kafka -> Delta Lake bronze layer (Spark Structured Streaming).
 
+Two modes (env TRIGGER_MODE):
+  availableNow (default) - process everything new in Kafka since the last run,
+                           then stop. Run it on demand or on a schedule. Light on RAM.
+  continuous             - keep running, one micro-batch per TRIGGER_INTERVAL.
+Both use the same checkpoint, so you can switch between them at any time.
+
 Reads every Bluesky topic from Kafka and appends the raw events to one Delta table,
 with Kafka metadata for lineage. A checkpoint makes the job exactly-once: if it stops
 or crashes, it restarts from the last committed Kafka offsets with no gaps and no
@@ -20,8 +26,9 @@ TOPIC_PATTERN = os.getenv("TOPIC_PATTERN", "bsky\\..*")      # all bsky.* topics
 LAKE_PATH = os.getenv("LAKE_PATH", "/lake")
 BRONZE_PATH = f"{LAKE_PATH}/bronze/events"
 CHECKPOINT_PATH = f"{LAKE_PATH}/_checkpoints/bronze_events"
+TRIGGER_MODE = os.getenv("TRIGGER_MODE", "availableNow")
 TRIGGER_INTERVAL = os.getenv("TRIGGER_INTERVAL", "1 minute")
-MAX_OFFSETS_PER_TRIGGER = int(os.getenv("MAX_OFFSETS_PER_TRIGGER", "200000"))
+MAX_OFFSETS_PER_TRIGGER = int(os.getenv("MAX_OFFSETS_PER_TRIGGER", "100000"))
 
 
 def build_spark(app_name: str) -> SparkSession:
@@ -72,27 +79,36 @@ def main() -> None:
         .load()
     )
 
-    query = (
+    writer = (
         to_bronze(kafka_df)
         .writeStream.format("delta")
         .outputMode("append")
         .option("checkpointLocation", CHECKPOINT_PATH)
         .partitionBy("event_date", "event_type")
-        .trigger(processingTime=TRIGGER_INTERVAL)
         .queryName("bronze_events")
-        .start(BRONZE_PATH)
     )
+    if TRIGGER_MODE == "continuous":
+        writer = writer.trigger(processingTime=TRIGGER_INTERVAL)
+    else:
+        writer = writer.trigger(availableNow=True)
+    query = writer.start(BRONZE_PATH)
 
-    print(f"Streaming bronze -> {BRONZE_PATH} (trigger {TRIGGER_INTERVAL})", flush=True)
-    # Log one line per micro-batch so progress is visible in `docker logs`
+    print(f"bronze -> {BRONZE_PATH} (mode={TRIGGER_MODE})", flush=True)
+    total_rows, seen = 0, set()
+    # Log one line per micro-batch so progress is visible in the console / docker logs
     while query.isActive:
-        query.awaitTermination(60)
-        p = query.lastProgress
-        if p:
+        query.awaitTermination(10)
+        for p in query.recentProgress:
+            if p["batchId"] in seen:
+                continue
+            seen.add(p["batchId"])
+            total_rows += p["numInputRows"]
             print(f"batch={p['batchId']} rows={p['numInputRows']} "
-                  f"in={p.get('inputRowsPerSecond', 0):.0f}/s "
                   f"processed={p.get('processedRowsPerSecond', 0):.0f}/s "
                   f"duration_ms={p['durationMs'].get('triggerExecution')}", flush=True)
+    if query.exception():
+        raise query.exception()
+    print(f"done: {total_rows} new rows written to bronze", flush=True)
 
 
 if __name__ == "__main__":

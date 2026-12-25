@@ -16,8 +16,12 @@ if errorlevel 1 (
 )
 echo Docker OK >> %LOG%
 
+REM Remove any old always-on Spark container (from before Spark became on-demand,
+REM or created when the project lived in another folder) - it would restart-loop.
+docker rm -f spark-bronze >nul 2>&1
+
 echo [2/5] Starting Kafka containers...
-docker compose up -d >> %LOG% 2>&1
+docker compose up -d kafka >> %LOG% 2>&1
 if errorlevel 1 (
   echo ERROR: docker compose up failed >> %LOG%
   echo ERROR: docker compose failed - see data\setup.log
@@ -73,6 +77,6 @@ echo === Setup finished %date% %time% >> %LOG%
 
 echo.
 echo Done! The producer is running in a minimised window called "Bluesky producer".
-echo Live log: data\producer.log    Kafka UI: http://localhost:8080
+echo Live log: data\producer.log
 echo To stop everything, run stop.bat
 timeout /t 15
