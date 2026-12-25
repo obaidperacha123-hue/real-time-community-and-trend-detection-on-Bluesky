@@ -48,5 +48,33 @@ services:
       kafka:
         condition: service_healthy
 
+  # Spark Structured Streaming job: Kafka -> Delta Lake bronze table
+  spark-bronze:
+    image: spark:3.5.8-scala2.12-java17-python3-ubuntu
+    container_name: spark-bronze
+    user: root                      # needed to write the jar cache and the lake volume
+    ports:
+      - "4050:4040"                 # Spark UI: http://localhost:4050 (4040 is often taken)
+    environment:
+      KAFKA_BOOTSTRAP: kafka:19092
+      LAKE_PATH: /lake
+      PYTHONPATH: /app
+    volumes:
+      - ./spark:/app                # job code from this repo
+      - lake:/lake                  # Delta tables + streaming checkpoints
+      - ivy-cache:/root/.ivy2       # downloaded Kafka/Delta jars, kept between restarts
+    command: >
+      /opt/spark/bin/spark-submit
+      --master local[2]
+      --driver-memory 1g
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8,io.delta:delta-spark_2.12:3.3.2
+      /app/bronze_stream.py
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped         # if it crashes, restart; the checkpoint makes that safe
+
 volumes:
   kafka-data:
+  lake:
+  ivy-cache:
