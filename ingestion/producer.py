@@ -101,11 +101,15 @@ class Ingestor:
             "linger.ms": 50,              # small batching window = higher throughput
             "enable.idempotence": True,   # no duplicates from producer retries
             "acks": "all",
+            # Bigger local buffer so short Kafka slowdowns don't stall the reader
+            "queue.buffering.max.messages": 500_000,
+            "queue.buffering.max.kbytes": 512 * 1024,
         })
         self.cursor = load_cursor()
         self.stop = asyncio.Event()
         self.counts: dict[str, int] = {t: 0 for t in ALL_TOPICS}
         self.delivery_errors = 0
+        self.buffer_waits = 0
 
     def _on_delivery(self, err, _msg) -> None:
         if err is not None:
@@ -113,10 +117,24 @@ class Ingestor:
             log.error("delivery failed: %s", err)
 
     def handle(self, raw: str | bytes) -> None:
-        event = json.loads(raw)
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            log.warning("skipping malformed message: %.100r", raw)
+            return
         topic, key = route(event)
-        self.producer.produce(topic, value=raw if isinstance(raw, bytes) else raw.encode(),
-                              key=key, on_delivery=self._on_delivery)
+        value = raw if isinstance(raw, bytes) else raw.encode()
+        while True:
+            try:
+                self.producer.produce(topic, value=value, key=key,
+                                      on_delivery=self._on_delivery)
+                break
+            except BufferError:
+                # Local queue is full: Kafka is slower than Jetstream right now
+                # (typical when catching up on a backlog). Apply backpressure:
+                # wait for deliveries to drain, then retry. Never drop the event.
+                self.buffer_waits += 1
+                self.producer.poll(0.5)
         self.producer.poll(0)  # serve delivery callbacks without blocking
         self.counts[topic] += 1
         self.cursor = event.get("time_us", self.cursor)
@@ -137,9 +155,11 @@ class Ingestor:
                          for t in ALL_TOPICS}
                 total = sum(rates.values())
                 lag_s = (time.time() * 1e6 - self.cursor) / 1e6 if self.cursor else 0
-                log.info("%.0f ev/s  %s  lag=%.1fs  errors=%d", total,
-                         " ".join(f"{k}={v:.0f}" for k, v in rates.items()),
-                         lag_s, self.delivery_errors)
+                log.info("%.0f ev/s  %s  lag=%.1fs  errors=%d  buffer_waits=%d  queued=%d",
+                         total, " ".join(f"{k}={v:.0f}" for k, v in rates.items()),
+                         lag_s, self.delivery_errors, self.buffer_waits, len(self.producer))
+                if total == 0:
+                    log.warning("no events received in the last %ds", int(elapsed))
                 last_counts, last_stats = dict(self.counts), now
 
     async def consume(self) -> None:
@@ -157,6 +177,14 @@ class Ingestor:
                             break
             except (websockets.ConnectionClosed, OSError) as e:
                 log.warning("connection lost: %s; retrying in %ss", e, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Anything unexpected: log it loudly and reconnect, instead of the
+                # reader task dying silently while the stats loop keeps running.
+                log.exception("unexpected error in reader; reconnecting in %ss", backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60)
 
